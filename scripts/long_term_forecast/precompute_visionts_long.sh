@@ -25,12 +25,15 @@ for ds in $DATASETS; do
 done
 
 pre_one() {  # ds pl gpu
-  local ds=$1 pl=$2 gpu=$3 T P
+  local ds=$1 pl=$2 gpu=$3 T P data root_path data_path enc_in seq hz Pst fp16=""
   IFS='|' read -r T P <<< "$(get_long "$ds")"
+  IFS='|' read -r data root_path data_path enc_in seq hz Pst <<< "$(get_ds "$ds")"
+  [ "$enc_in" -gt 100 ] && fp16="--save_fp16"   # electricity / traffic: halve the cache size
   local logf="$PRE_LOG_DIR/${ds}_T${T}_P${P}_${pl}.log"
   echo "[gpu $gpu] START $ds pl$pl (teacher T=$T P=$P)"
   CUDA_VISIBLE_DEVICES=$gpu python -u utils/precompute_visionts_long_forecast.py \
     --dataset "$ds" --pred_len "$pl" --teacher_seq_len "$T" --periodicity "$P" \
+    --student_seq_len "$seq" $fp16 \
     --ckpt_dir "$CKPT_DIR" > "$logf" 2>&1 \
     && echo "[gpu $gpu] DONE  $ds pl$pl  ($(grep -m1 Coverage "$logf"))" \
     || echo "[gpu $gpu] FAIL  $ds pl$pl -> $logf"
