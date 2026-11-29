@@ -52,6 +52,8 @@ get_ds() { case "$1" in
 
 # SOURCE=visionts_long: teacher look-back | periodicity per dataset, fixed in advance from
 # the VisionTS++ repo's zero-shot LTSF scripts (not tuned on test). The student keeps 96.
+# traffic / national_illness are NOT in their scripts: our own choice (traffic = same as
+# electricity, hourly; ILI = 2 years of weekly data with the yearly period 52).
 get_long() { case "$1" in
   ETTh1)       echo "2880|24" ;;
   ETTh2)       echo "1728|24" ;;
@@ -59,6 +61,8 @@ get_long() { case "$1" in
   ETTm2)       echo "4032|96" ;;
   weather)     echo "4032|144" ;;
   electricity) echo "2880|24" ;;
+  traffic)          echo "2880|24" ;;
+  national_illness) echo "104|52" ;;
   *) echo "NO long-context teacher setting for: $1" >&2; return 1 ;; esac; }
 
 # Student-specific run.py flags (everything except data/seq/pred/reg args).
