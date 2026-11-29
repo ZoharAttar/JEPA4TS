@@ -49,6 +49,8 @@ DATASET_CONFIGS = {
     'ETTm2': {'data': 'ETTm2', 'root_path': './dataset/ETT-small/', 'data_path': 'ETTm2.csv', 'freq': 't'},
     'weather': {'data': 'custom', 'root_path': './dataset/weather/', 'data_path': 'weather.csv', 'freq': 'h'},
     'electricity': {'data': 'custom', 'root_path': './dataset/electricity/', 'data_path': 'electricity.csv', 'freq': 'h'},
+    'traffic': {'data': 'custom', 'root_path': './dataset/traffic/', 'data_path': 'traffic.csv', 'freq': 'h'},
+    'national_illness': {'data': 'custom', 'root_path': './dataset/illness/', 'data_path': 'national_illness.csv', 'freq': 'h'},
 }
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
@@ -59,9 +61,10 @@ def get_ts_hash(ts_array):
 
 
 @torch.no_grad()
-def forecast_mv_grouped(model, x, pred_len, group=21):
+def forecast_mv_grouped(model, x, pred_len, group=21, max_images=256):
     """VisionTS++ MV forecast; splits wide datasets into channel groups of <= `group`
-    variables (same rule as the on-the-fly regularizer). x: [B, L, N] -> [B, pred_len, N]."""
+    variables (same rule as the on-the-fly regularizer), at most `max_images` images per
+    forward pass. x: [B, L, N] -> [B, pred_len, N]."""
     def fwd(inp):
         out = model.forward(inp)
         return out[0] if isinstance(out, (list, tuple)) else out
@@ -73,7 +76,8 @@ def forecast_mv_grouped(model, x, pred_len, group=21):
     if pad:
         x = torch.cat([x, x[..., -1:].expand(B, L, pad)], dim=-1)
     xc = x.reshape(B, L, n_chunks, group).permute(0, 2, 1, 3).reshape(B * n_chunks, L, group)
-    y = fwd(xc)[:, -pred_len:, :]
+    y = torch.cat([fwd(xc[s:s + max_images])[:, -pred_len:, :]
+                   for s in range(0, xc.shape[0], max_images)], dim=0)
     y = y.reshape(B, n_chunks, pred_len, group).permute(0, 2, 1, 3).reshape(B, pred_len, n_chunks * group)
     return y[..., :N]
 
@@ -92,6 +96,8 @@ def main():
     p.add_argument('--batch_size', type=int, default=64)
     p.add_argument('--norm_const', type=float, default=0.4)
     p.add_argument('--align_const', type=float, default=0.4)
+    p.add_argument('--save_fp16', action='store_true',
+                   help='store forecasts as float16 (halves disk; used for electricity/traffic)')
     args = p.parse_args()
 
     cfg = DATASET_CONFIGS[args.dataset]
@@ -129,7 +135,8 @@ def main():
             continue
         y = forecast_mv_grouped(model, x[keep].to(DEVICE), args.pred_len).cpu().numpy()
         for j, i in enumerate(keep):
-            np.save(os.path.join(cache_dir, f"{hashes[i]}.npy"), y[j].astype(np.float32))
+            np.save(os.path.join(cache_dir, f"{hashes[i]}.npy"),
+                    y[j].astype(np.float16 if args.save_fp16 else np.float32))
             existing.add(hashes[i])
             generated += 1
 
