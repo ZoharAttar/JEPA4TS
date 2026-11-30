@@ -20,6 +20,199 @@ class Exp_Long_Term_Forecast(Exp_Basic):
     def __init__(self, args):
         super(Exp_Long_Term_Forecast, self).__init__(args)
 
+        # Optional: VisionTS++ prediction (forecast) regularizer.
+        #   L = MSE(student, y_true) + weight * MSE(student, visionts++_forecast)
+        # The VisionTS++ forecast is frozen (no grad), computed on-the-fly from the
+        # SAME look-back window the student sees, in colorized-multivariate (MV) mode.
+        # Off by default -> plain training is unchanged unless --vts_pred_reg is set.
+        self.vts_reg = getattr(args, 'vts_pred_reg', False)
+        # Teacher forecast source: 'visionts' (VisionTS++, on-the-fly) or 'timesfm'
+        # (precomputed TimesFM forecasts loaded by hash). TimesFM is the non-vision
+        # ablation: same regularizer, a TS foundation model instead of a visual one.
+        # 'timesfm' = univariate (CI) TimesFM forecasts; 'timesfm_mv' = joint
+        # multivariate TimesFM forecasts (all channels in one context).
+        # 'visionts_long' = precomputed VisionTS++ MV forecasts from a LONGER teacher
+        # look-back (--vts_teacher_seq_len) ending at the same step as the student's
+        # 96-step window; windows without enough history have no entry and are masked.
+        self.vts_source = getattr(args, 'vts_pred_source', 'visionts')
+        if self.vts_reg and self.vts_source == 'wavelet':
+            # 'wavelet' = smoothing ablation: the reg target is a wavelet-denoised copy of
+            # the TRUE label (no model). Tests whether the foundation-model teachers help
+            # mainly as smoothers.
+            import pywt  # noqa: F401  (fail early if PyWavelets is missing)
+            self.vts_reg_weight = getattr(args, 'vts_pred_reg_weight', 1.0)
+            self.wav_name = getattr(args, 'wavelet', 'sym5')
+            self.wav_level = getattr(args, 'wavelet_level', 2)
+            self.wav_mode = getattr(args, 'wavelet_mode', 'symmetric')
+            print(f"[pred-reg] source=wavelet ({self.wav_name}, zero {self.wav_level} finest "
+                  f"detail levels, mode={self.wav_mode}), weight={self.vts_reg_weight}")
+        elif self.vts_reg and (self.vts_source.startswith('timesfm') or self.vts_source == 'visionts_long'):
+            import os as _os
+            stem = _os.path.splitext(_os.path.basename(args.data_path))[0]
+            if self.vts_source == 'visionts_long':
+                T = getattr(args, 'vts_teacher_seq_len', 0)
+                P = getattr(args, 'vts_pred_periodicity', 24)
+                self.fc_cache = _os.path.join(
+                    args.root_path, f"visionts_long_forecast_{stem}_T{T}_P{P}_{args.pred_len}")
+                hint = (f"utils/precompute_visionts_long_forecast.py --dataset {stem} "
+                        f"--pred_len {args.pred_len} --teacher_seq_len {T} --periodicity {P}")
+            else:
+                prefix = "timesfm_mv_forecast" if self.vts_source == 'timesfm_mv' else "timesfm_forecast"
+                mode = 'mv' if self.vts_source == 'timesfm_mv' else 'ci'
+                self.fc_cache = _os.path.join(args.root_path, f"{prefix}_{stem}_{args.pred_len}")
+                hint = (f"utils/precompute_timesfm_forecast.py --dataset {stem} "
+                        f"--pred_len {args.pred_len} --mode {mode}")
+            if not _os.path.isdir(self.fc_cache):
+                raise ValueError(f"Teacher forecast cache not found: {self.fc_cache}\n   Run {hint} first!")
+            self.vts_reg_weight = getattr(args, 'vts_pred_reg_weight', 1.0)
+            n = len([f for f in os.listdir(self.fc_cache) if f.endswith('.npy')])
+            print(f"[pred-reg] source={self.vts_source}, weight={self.vts_reg_weight}, "
+                  f"cache={self.fc_cache} ({n} forecasts)")
+        elif self.vts_reg:
+            from visionts import VisionTSpp
+            arch = getattr(args, 'vts_pred_arch', 'mae_base')
+            ckpt_dir = getattr(args, 'vts_pred_ckpt_dir', './hf_models/VisionTSpp')
+            ckpt_path = os.path.join(ckpt_dir, f"visiontspp_{arch.split('_')[1]}.ckpt")
+            # Rendering of the teacher forecast: 'mv' = colorized multivariate
+            # (color=True, all vars in one image), 'ci' = per-variable grayscale
+            # (color=False, each variable forecast on its own image).
+            self.vts_render = getattr(args, 'vts_pred_render', 'mv')
+            color = (self.vts_render == 'mv')
+            self.vts_teacher = VisionTSpp(
+                arch=arch, finetune_type='none', ckpt_path=ckpt_path, load_ckpt=True,
+                quantile=True, clip_input=0, complete_no_clip=False, color=color,
+            ).to(self.device).eval()
+            for p in self.vts_teacher.parameters():
+                p.requires_grad = False
+            self.vts_P = getattr(args, 'vts_pred_periodicity', 24)
+            self.vts_teacher.update_config(
+                context_len=args.seq_len, pred_len=args.pred_len,
+                periodicity=self.vts_P, norm_const=0.4, align_const=0.4)
+            self.vts_reg_weight = getattr(args, 'vts_pred_reg_weight', 1.0)
+            print(f"[VTS pred-reg] weight={self.vts_reg_weight}, periodicity={self.vts_P}, "
+                  f"render={self.vts_render} (color={color}), context={args.seq_len}")
+
+    def _vts_forecast(self, batch_x, f_dim):
+        """Frozen VisionTS++ forecast target for the student's input window.
+
+        batch_x: [B, seq_len, N] (scaled, on device) -> [B, pred_len, N'] detached.
+        'mv': feed all vars at once (one colorized image).
+        'ci': fold vars into the batch, forecast each variable on its own image.
+        Forced to fp32 (autocast disabled) for a stable teacher target.
+        """
+        if self.vts_source.startswith('timesfm'):
+            return self._cached_forecast(batch_x, f_dim)[0]
+        with torch.no_grad(), torch.cuda.amp.autocast(enabled=False):
+            x = batch_x.float()
+            if self.vts_render == 'ci':
+                B, L, N = x.shape
+                xi = x.permute(0, 2, 1).reshape(B * N, L, 1)   # [B*N, L, 1]
+                y = self.vts_teacher.forward(xi)
+                if isinstance(y, (list, tuple)):
+                    y = y[0]
+                y = y[..., 0].reshape(B, N, -1).permute(0, 2, 1)  # [B, pred_len, N]
+            else:
+                y = self._vts_mv_grouped(x)
+            y = y[:, -self.args.pred_len:, f_dim:]
+        return y.detach()
+
+    def _vts_mv_grouped(self, x, max_images=256):
+        """MV forecast, splitting wide datasets into channel groups.
+
+        MV packs every variable into one 224-px image (224 // N rows each), which
+        breaks once N is large (electricity 321, traffic 862 -> 0 rows). If N exceeds
+        --vts_pred_mv_group (default 21), split the channels into groups of that size,
+        render each group as its own MV image, and stitch the forecasts back. N <= group
+        is a single image, so ETT (7) / exchange (8) / weather (21) are unchanged.
+        """
+        def fwd(inp):
+            out = self.vts_teacher.forward(inp)
+            return out[0] if isinstance(out, (list, tuple)) else out  # quantile median
+
+        B, L, N = x.shape
+        G = getattr(self.args, 'vts_pred_mv_group', 21)
+        if N <= G:
+            return fwd(x)
+        n_chunks = -(-N // G)
+        pad = n_chunks * G - N
+        if pad:  # replicate the last channel (avoids zero-variance series), dropped later
+            x = torch.cat([x, x[..., -1:].expand(B, L, pad)], dim=-1)
+        xc = x.reshape(B, L, n_chunks, G).permute(0, 2, 1, 3).reshape(B * n_chunks, L, G)
+        ys = [fwd(xc[s:s + max_images]) for s in range(0, xc.shape[0], max_images)]
+        y = torch.cat(ys, dim=0)                                  # [B*n_chunks, P, G]
+        P = y.shape[1]
+        y = y.reshape(B, n_chunks, P, G).permute(0, 2, 1, 3).reshape(B, P, n_chunks * G)
+        return y[..., :N]
+
+    def _cached_forecast(self, batch_x, f_dim, allow_missing=False):
+        """Load precomputed teacher forecasts (TimesFM / long-context VisionTS++) by
+        the md5 hash of the student's input window.
+
+        batch_x: [B, seq_len, N] -> (y [B, pred_len, N'] detached, mask [B] float).
+        allow_missing=False raises on a missing entry; True returns zeros there with
+        mask 0 (used by 'visionts_long', whose earliest windows have no teacher).
+        """
+        import hashlib
+        x = batch_x.detach().cpu().numpy().astype(np.float32)   # [B, L, N]
+        outs, mask = [], []
+        shape = None
+        for i in range(x.shape[0]):
+            h = hashlib.md5(x[i].astype(np.float32).tobytes()).hexdigest()[:16]
+            path = os.path.join(self.fc_cache, f"{h}.npy")
+            if os.path.exists(path):
+                f = torch.from_numpy(np.load(path)).float()        # [pred_len, N] (cache may be fp16)
+                shape = f.shape
+                outs.append(f); mask.append(1.0)
+            elif allow_missing:
+                outs.append(None); mask.append(0.0)
+            else:
+                raise FileNotFoundError(
+                    f"Teacher forecast not found: {path}\n"
+                    f"Run the matching precompute script for this dataset/pred_len.")
+        if shape is None:                                          # whole batch masked
+            shape = (self.args.pred_len, x.shape[2])
+        outs = [o if o is not None else torch.zeros(shape) for o in outs]
+        y = torch.stack(outs, dim=0).to(batch_x.device).float()   # [B, pred_len, N]
+        m = torch.tensor(mask, device=batch_x.device)
+        return y[:, -self.args.pred_len:, f_dim:].detach(), m
+
+    def _wavelet_smooth_label(self, batch_x, batch_y, f_dim):
+        """Wavelet-smoothed copy of the label.
+
+        Smooths [input window ; label] jointly along time (so the label's left edge has
+        real context instead of a boundary artifact), zeroes the `wavelet_level` finest
+        detail-coefficient levels, reconstructs, and returns the label part.
+        batch_x: [B, L, N], batch_y: [B, P, N'] -> [B, P, N'] detached.
+        """
+        import pywt
+        ctx = batch_x[..., f_dim:].detach().float().cpu().numpy()
+        lab = batch_y.detach().float().cpu().numpy()
+        full = np.concatenate([ctx, lab], axis=1)                  # [B, L+P, N']
+        coeffs = pywt.wavedec(full, self.wav_name, mode=self.wav_mode, axis=1)
+        k = min(self.wav_level, len(coeffs) - 1)                   # coeffs[0] = approximation
+        for i in range(1, k + 1):
+            coeffs[-i] = np.zeros_like(coeffs[-i])
+        smooth = pywt.waverec(coeffs, self.wav_name, mode=self.wav_mode, axis=1)
+        smooth = smooth[:, :full.shape[1], :]                      # waverec can add 1 step
+        y = smooth[:, -lab.shape[1]:, :]
+        return torch.from_numpy(np.ascontiguousarray(y)).to(batch_y.device).float()
+
+    def _reg_term(self, outputs, batch_x, f_dim, batch_y=None):
+        """Prediction-regularizer MSE between the student forecast and the teacher's.
+        For 'visionts_long', samples without a teacher forecast are masked out.
+        For 'wavelet', the target is the wavelet-smoothed true label."""
+        if self.vts_source == 'wavelet':
+            y = self._wavelet_smooth_label(batch_x, batch_y, f_dim)
+            return nn.functional.mse_loss(outputs, y.to(outputs.dtype))
+        if self.vts_source == 'visionts_long':
+            y, m = self._cached_forecast(batch_x, f_dim, allow_missing=True)
+            if m.sum() == 0:
+                return outputs.sum() * 0.0
+            m = m.view(-1, 1, 1).to(outputs.dtype)
+            sq = (outputs - y.to(outputs.dtype)) ** 2 * m
+            return sq.sum() / (m.sum() * outputs.shape[1] * outputs.shape[2])
+        return nn.functional.mse_loss(outputs, self._vts_forecast(batch_x, f_dim).to(outputs.dtype))
+
     def _build_model(self):
         model = self.model_dict[self.args.model].Model(self.args).float()
 
@@ -126,6 +319,8 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                         outputs = outputs[:, -self.args.pred_len:, f_dim:]
                         batch_y = batch_y[:, -self.args.pred_len:, f_dim:].to(self.device)
                         loss = criterion(outputs, batch_y)
+                        if self.vts_reg:
+                            loss = loss + self.vts_reg_weight * self._reg_term(outputs, batch_x, f_dim, batch_y)
                         train_loss.append(loss.item())
                 else:
                     outputs = self.model(batch_x, batch_x_mark, dec_inp, batch_y_mark)
@@ -134,6 +329,8 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                     outputs = outputs[:, -self.args.pred_len:, f_dim:]
                     batch_y = batch_y[:, -self.args.pred_len:, f_dim:].to(self.device)
                     loss = criterion(outputs, batch_y)
+                    if self.vts_reg:
+                        loss = loss + self.vts_reg_weight * self._reg_term(outputs, batch_x, f_dim, batch_y)
                     train_loss.append(loss.item())
 
                 if (i + 1) % 100 == 0:
