@@ -4,9 +4,14 @@ Plot the prediction-regularizer TARGETS against the ground truth on train window
 For each chosen train window (student look-back 96), one figure with one subplot per
 variable shows:
     input history (gray) | ground truth future, wav1, wav2, wav3 (wavelet-smoothed truth),
-    VisionTS++ CI forecast, VisionTS++ MV forecast
+    VisionTS++ CI forecast, VisionTS++ MV forecast, TimesFM CI / MV forecasts
 All series are in the same scaled space the student is trained in. Targets are built
-exactly as in exp_long_term_forecasting.py (_wavelet_smooth_label / _vts_forecast).
+exactly as in exp_long_term_forecasting.py (_wavelet_smooth_label / _vts_forecast /
+_cached_forecast). TimesFM is not run here (it lives in the separate `tfm` env): its
+forecasts are read from the precomputed teacher caches
+({root}/timesfm_forecast_{stem}_{pred_len} and timesfm_mv_forecast_...) by the md5 hash
+of the input window, as in training. A missing cache is skipped with a warning;
+missing entries are NaN (gaps in the plot, ignored in the summary).
 
 Also prints, over many train windows, each target's MSE/MAE to the truth and its
 roughness (mean |y[t+1]-y[t]|), to put numbers on what the plots show.
@@ -32,7 +37,8 @@ if project_root not in sys.path:
 from utils.eval_visionts_baseline import DATASET_CONFIGS, DEVICE, load_visionts_forecaster  # noqa: E402
 
 COLORS = {'truth': 'black', 'wav1': '#9ecae1', 'wav2': '#4292c6', 'wav3': '#08306b',
-          'VTS CI': '#e6550d', 'VTS MV': '#31a354'}
+          'VTS CI': '#e6550d', 'VTS MV': '#31a354', 'TFM CI': '#c51b8a', 'TFM MV': '#756bb1'}
+TFM_CACHES = {'TFM CI': 'timesfm_forecast', 'TFM MV': 'timesfm_mv_forecast'}
 
 
 def wavelet_smooth(x, y, level, wavelet='sym5', mode='symmetric'):
@@ -61,7 +67,24 @@ def vts_forecast(model, x, pred_len, ci):
     return y[:, -pred_len:, :]
 
 
-def build_targets(x, y, models, pred_len, batch_size):
+def cached_forecast(cache_dir, x, pred_len):
+    """Precomputed teacher forecasts by md5 of the float32 [L, N] window, as in
+    Exp_Long_Term_Forecast._cached_forecast. x: [B,L,N] -> ([B,P,N] with NaN where
+    missing, number found)."""
+    import hashlib
+    B, _, N = x.shape
+    y = np.full((B, pred_len, N), np.nan, dtype=np.float32)
+    found = 0
+    for b in range(B):
+        h = hashlib.md5(np.ascontiguousarray(x[b], dtype=np.float32).tobytes()).hexdigest()[:16]
+        path = os.path.join(cache_dir, f"{h}.npy")
+        if os.path.exists(path):
+            y[b] = np.load(path).astype(np.float32)[-pred_len:]
+            found += 1
+    return y, found
+
+
+def build_targets(x, y, models, pred_len, batch_size, caches=None):
     """x: [B,L,N], y: [B,P,N] numpy -> dict name -> [B,P,N] numpy."""
     out = {'truth': y}
     for lvl in (1, 2, 3):
@@ -72,6 +95,10 @@ def build_targets(x, y, models, pred_len, batch_size):
             xb = torch.from_numpy(x[s:s + batch_size]).float().to(DEVICE)
             parts.append(vts_forecast(model, xb, pred_len, ci).cpu().numpy())
         out[name] = np.concatenate(parts, axis=0)
+    for name, cache_dir in (caches or {}).items():
+        out[name], found = cached_forecast(cache_dir, x, pred_len)
+        if found < x.shape[0]:
+            print(f"[warn] {name}: {found}/{x.shape[0]} windows in {cache_dir}")
     return out
 
 
@@ -117,20 +144,29 @@ def main():
                         periodicity=cfg['periodicity'], norm_const=0.4, align_const=0.4)
         models[name] = (m, ci)
 
+    caches = {}
+    stem = os.path.splitext(cfg['data_path'])[0]
+    for name, prefix in TFM_CACHES.items():
+        d = os.path.join(cfg['root_path'], f"{prefix}_{stem}_{args.pred_len}")
+        if os.path.isdir(d):
+            caches[name] = d
+        else:
+            print(f"[warn] {name} skipped: no cache {d} (run utils/precompute_timesfm_forecast.py)")
+
     # ── Summary over many train windows ────────────────────────────────────────
     stat_idx = np.linspace(0, n - 1, min(args.n_stats, n)).astype(int)
     x, y = get(stat_idx)
-    T = build_targets(x, y, models, args.pred_len, args.batch_size)
+    T = build_targets(x, y, models, args.pred_len, args.batch_size, caches)
     print(f"\n{args.dataset}  pred_len={args.pred_len}  train windows={len(stat_idx)} of {n}")
     print("target\tMSE_to_truth\tMAE_to_truth\troughness")
     for k, v in T.items():
-        rough = np.abs(np.diff(v, axis=1)).mean()
-        print(f"{k}\t{((v - y) ** 2).mean():.4f}\t{np.abs(v - y).mean():.4f}\t{rough:.4f}")
+        rough = np.nanmean(np.abs(np.diff(v, axis=1)))
+        print(f"{k}\t{np.nanmean((v - y) ** 2):.4f}\t{np.nanmean(np.abs(v - y)):.4f}\t{rough:.4f}")
 
     # ── Plots ──────────────────────────────────────────────────────────────────
     idx = args.indices if args.indices else np.linspace(0, n - 1, args.n_windows + 2).astype(int)[1:-1]
     x, y = get(idx)
-    T = build_targets(x, y, models, args.pred_len, args.batch_size)
+    T = build_targets(x, y, models, args.pred_len, args.batch_size, caches)
     cols = train_set.data_x.shape[1] if hasattr(train_set, 'data_x') else y.shape[2]
     names = None
     try:
@@ -149,13 +185,13 @@ def main():
             ax = axes[r, 0]
             ax.plot(t_in, x[b, :, v], color='gray', lw=1, label='input')
             for k, series in T.items():
-                lw = 1.6 if k in ('truth', 'VTS CI', 'VTS MV') else 1.1
+                lw = 1.1 if k.startswith('wav') else 1.6
                 ls = '--' if k.startswith('wav') else '-'
                 ax.plot(t_out, series[b, :, v], color=COLORS[k], lw=lw, ls=ls, label=k)
             ax.axvline(0, color='gray', ls=':', lw=1)
             ax.set_ylabel(names[v] if names and v < len(names) else f'var {v}')
             if r == 0:
-                ax.legend(ncol=7, fontsize=8, loc='upper left')
+                ax.legend(ncol=9, fontsize=8, loc='upper left')
         axes[-1, 0].set_xlabel('time step (0 = forecast start)')
         fig.suptitle(f"{args.dataset}  train window {wi}  look-back {L}  horizon {P}")
         fig.tight_layout()
