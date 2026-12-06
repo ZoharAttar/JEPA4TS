@@ -96,6 +96,12 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             # (color=True, all vars in one image), 'ci' = per-variable grayscale
             # (color=False, each variable forecast on its own image).
             self.vts_render = getattr(args, 'vts_pred_render', 'mv')
+            # 'visionts_long_live' = the long-context teacher (as 'visionts_long') but run
+            # on-the-fly instead of from a precomputed cache (no disk; for electricity /
+            # traffic). Always MV, context = --vts_teacher_seq_len.
+            long_live = (self.vts_source == 'visionts_long_live')
+            if long_live:
+                self.vts_render = 'mv'
             color = (self.vts_render == 'mv')
             self.vts_teacher = VisionTSpp(
                 arch=arch, finetune_type='none', ckpt_path=ckpt_path, load_ckpt=True,
@@ -104,12 +110,34 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             for p in self.vts_teacher.parameters():
                 p.requires_grad = False
             self.vts_P = getattr(args, 'vts_pred_periodicity', 24)
+            ctx_len = getattr(args, 'vts_teacher_seq_len', 0) if long_live else args.seq_len
+            if long_live and ctx_len <= args.seq_len:
+                raise ValueError("visionts_long_live needs --vts_teacher_seq_len > --seq_len")
             self.vts_teacher.update_config(
-                context_len=args.seq_len, pred_len=args.pred_len,
+                context_len=ctx_len, pred_len=args.pred_len,
                 periodicity=self.vts_P, norm_const=0.4, align_const=0.4)
             self.vts_reg_weight = getattr(args, 'vts_pred_reg_weight', 1.0)
-            print(f"[VTS pred-reg] weight={self.vts_reg_weight}, periodicity={self.vts_P}, "
-                  f"render={self.vts_render} (color={color}), context={args.seq_len}")
+            if long_live:
+                # The scaled train series (starts at row 0 for every horizon) and a map
+                # from the student window's hash to its start index i. The teacher context
+                # of window i is series[i+seq_len-T : i+seq_len]; windows with less history
+                # are masked (same rule as the cached 'visionts_long').
+                import hashlib
+                train_set, _ = self._get_data(flag='train')
+                series = np.asarray(train_set.data_x, dtype=np.float32)
+                self.long_series = torch.from_numpy(series)                     # [T_train, N] CPU
+                self.long_T = ctx_len
+                self.long_idx = {}
+                for i in range(series.shape[0] - args.seq_len + 1):
+                    h = hashlib.md5(series[i:i + args.seq_len].tobytes()).hexdigest()[:16]
+                    self.long_idx.setdefault(h, i)
+                n_ok = sum(1 for i in self.long_idx.values() if i + args.seq_len >= ctx_len)
+                print(f"[pred-reg] source=visionts_long_live, weight={self.vts_reg_weight}, "
+                      f"teacher context={ctx_len}, periodicity={self.vts_P}, render=mv, "
+                      f"windows with teacher: {n_ok}/{len(self.long_idx)}")
+            else:
+                print(f"[VTS pred-reg] weight={self.vts_reg_weight}, periodicity={self.vts_P}, "
+                      f"render={self.vts_render} (color={color}), context={args.seq_len}")
 
     def _vts_forecast(self, batch_x, f_dim):
         """Frozen VisionTS++ forecast target for the student's input window.
@@ -134,6 +162,27 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                 y = self._vts_mv_grouped(x)
             y = y[:, -self.args.pred_len:, f_dim:]
         return y.detach()
+
+    def _live_long_forecast(self, batch_x, f_dim):
+        """'visionts_long_live': VisionTS++ MV forecast from the LONG history ending where
+        the student's window ends, computed on-the-fly.
+        batch_x: [B, seq_len, N] -> (y [B, pred_len, N'] detached, mask [B])."""
+        import hashlib
+        x = batch_x.detach().cpu().numpy().astype(np.float32)
+        L, T, P = self.args.seq_len, self.long_T, self.args.pred_len
+        starts, mask = [], []
+        for b in range(x.shape[0]):
+            i = self.long_idx.get(hashlib.md5(x[b].tobytes()).hexdigest()[:16])
+            ok = i is not None and i + L >= T
+            starts.append(i + L - T if ok else None)
+            mask.append(1.0 if ok else 0.0)
+        y = torch.zeros(x.shape[0], P, x.shape[2], device=batch_x.device)
+        keep = [b for b, s in enumerate(starts) if s is not None]
+        if keep:
+            ctx = torch.stack([self.long_series[starts[b]:starts[b] + T] for b in keep]).to(batch_x.device)
+            with torch.no_grad(), torch.cuda.amp.autocast(enabled=False):
+                y[keep] = self._vts_mv_grouped(ctx.float())[:, -P:, :]
+        return y[:, :, f_dim:].detach(), torch.tensor(mask, device=batch_x.device)
 
     def _vts_mv_grouped(self, x, max_images=256):
         """MV forecast, splitting wide datasets into channel groups.
@@ -242,9 +291,13 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         if self.vts_source == 'wavelet':
             y = self._wavelet_smooth_label(batch_x, batch_y, f_dim)
             return nn.functional.mse_loss(outputs, y.to(outputs.dtype))
-        if self.vts_source in ('visionts_long', 'mstl'):
-            y, m = (self._mstl_target(batch_x, f_dim) if self.vts_source == 'mstl'
-                    else self._cached_forecast(batch_x, f_dim, allow_missing=True))
+        if self.vts_source in ('visionts_long', 'mstl', 'visionts_long_live'):
+            if self.vts_source == 'mstl':
+                y, m = self._mstl_target(batch_x, f_dim)
+            elif self.vts_source == 'visionts_long_live':
+                y, m = self._live_long_forecast(batch_x, f_dim)
+            else:
+                y, m = self._cached_forecast(batch_x, f_dim, allow_missing=True)
             if m.sum() == 0:
                 return outputs.sum() * 0.0
             m = m.view(-1, 1, 1).to(outputs.dtype)
