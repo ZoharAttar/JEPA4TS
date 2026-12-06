@@ -25,6 +25,7 @@ HORIZONS="${HORIZONS:-}"             # empty = each dataset's standard horizons
 LAMBDAS="${LAMBDAS:-0 1.0}"          # 0 = baseline; 1.0 = reg (best from the sweep)
 VTS_RENDER="${VTS_RENDER:-mv}"       # mv | ci
 SOURCE="${SOURCE:-visionts}"         # reg teacher: visionts | timesfm (CI) | timesfm_mv (joint multivariate) | visionts_long | wavelet | mstl
+LONG_MODE="${LONG_MODE:-cache}"      # SOURCE=visionts_long: cache (precomputed) | live (on-the-fly, no disk)
 WAVELET="${WAVELET:-sym5}"           # SOURCE=wavelet: PyWavelets wavelet name
 WAVELET_LEVEL="${WAVELET_LEVEL:-2}"  # SOURCE=wavelet: finest detail levels zeroed (1 mild ... 4 heavy)
 # Student channel-handling variants:
@@ -136,7 +137,11 @@ run_one() {
     if [ "$SOURCE" = "visionts_long" ]; then
       local tT tP; IFS='|' read -r tT tP <<< "$(get_long "$ds")" || return 1
       P="$tP"
-      reg_args="--vts_pred_reg --vts_pred_reg_weight $lam --vts_pred_source visionts_long --vts_teacher_seq_len $tT --vts_pred_periodicity $P"
+      if [ "$LONG_MODE" = "live" ]; then
+        reg_args="--vts_pred_reg --vts_pred_reg_weight $lam --vts_pred_source visionts_long_live --vts_teacher_seq_len $tT --vts_pred_periodicity $P --vts_pred_ckpt_dir $CKPT_DIR"
+      else
+        reg_args="--vts_pred_reg --vts_pred_reg_weight $lam --vts_pred_source visionts_long --vts_teacher_seq_len $tT --vts_pred_periodicity $P"
+      fi
     elif [ "$SOURCE" = "mstl" ]; then
       local mp; mp="$(get_mstl "$ds")" || return 1
       reg_args="--vts_pred_reg --vts_pred_reg_weight $lam --vts_pred_source mstl --mstl_periods $mp"
