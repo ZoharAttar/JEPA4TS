@@ -46,6 +46,25 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             self.wav_mode = getattr(args, 'wavelet_mode', 'symmetric')
             print(f"[pred-reg] source=wavelet ({self.wav_name}, zero {self.wav_level} finest "
                   f"detail levels, mode={self.wav_mode}), weight={self.vts_reg_weight}")
+        elif self.vts_reg and self.vts_source == 'mstl':
+            # 'mstl' = decomposition ablation: the reg target is trend + seasonal of the TRUE
+            # series (MSTL fit once on the scaled train split, residual dropped).
+            # Precomputed by utils/precompute_mstl_target.py; window i is found by its hash.
+            from utils.precompute_mstl_target import mstl_cache_path
+            stem = os.path.splitext(os.path.basename(args.data_path))[0]
+            periods = tuple(int(v) for v in str(getattr(args, 'mstl_periods', '')).split(',') if v)
+            path = mstl_cache_path(args.root_path, stem, args.seq_len, periods)
+            if not os.path.exists(path):
+                raise ValueError(f"MSTL target not found: {path}\n   Run utils/precompute_mstl_target.py "
+                                 f"--dataset <name> --periods {','.join(map(str, periods))} --seq_len {args.seq_len} first!")
+            z = np.load(path)
+            self.mstl_y = torch.from_numpy(z['y_mstl']).float()          # [T_train, N] (CPU)
+            self.mstl_idx = {}
+            for i, h in enumerate(z['hashes']):
+                self.mstl_idx.setdefault(str(h), i)
+            self.vts_reg_weight = getattr(args, 'vts_pred_reg_weight', 1.0)
+            print(f"[pred-reg] source=mstl (periods={periods}, trend+seasonal), weight="
+                  f"{self.vts_reg_weight}, target={path} ({len(self.mstl_idx)} windows)")
         elif self.vts_reg and (self.vts_source.startswith('timesfm') or self.vts_source == 'visionts_long'):
             import os as _os
             stem = _os.path.splitext(_os.path.basename(args.data_path))[0]
@@ -197,6 +216,25 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         y = smooth[:, -lab.shape[1]:, :]
         return torch.from_numpy(np.ascontiguousarray(y)).to(batch_y.device).float()
 
+    def _mstl_target(self, batch_x, f_dim):
+        """MSTL trend+seasonal target for each train window, looked up by input hash.
+
+        batch_x: [B, seq_len, N] -> (y [B, pred_len, N'] , mask [B]); mask 0 if the
+        window is not in the table (should not happen on the train split).
+        """
+        import hashlib
+        x = batch_x.detach().cpu().numpy().astype(np.float32)
+        L, P = self.args.seq_len, self.args.pred_len
+        ys, mask = [], []
+        for b in range(x.shape[0]):
+            i = self.mstl_idx.get(hashlib.md5(x[b].tobytes()).hexdigest()[:16])
+            if i is None or i + L + P > self.mstl_y.shape[0]:
+                ys.append(torch.zeros(P, self.mstl_y.shape[1])); mask.append(0.0)
+            else:
+                ys.append(self.mstl_y[i + L:i + L + P]); mask.append(1.0)
+        y = torch.stack(ys, dim=0).to(batch_x.device)[:, :, f_dim:]
+        return y, torch.tensor(mask, device=batch_x.device)
+
     def _reg_term(self, outputs, batch_x, f_dim, batch_y=None):
         """Prediction-regularizer MSE between the student forecast and the teacher's.
         For 'visionts_long', samples without a teacher forecast are masked out.
@@ -204,8 +242,9 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         if self.vts_source == 'wavelet':
             y = self._wavelet_smooth_label(batch_x, batch_y, f_dim)
             return nn.functional.mse_loss(outputs, y.to(outputs.dtype))
-        if self.vts_source == 'visionts_long':
-            y, m = self._cached_forecast(batch_x, f_dim, allow_missing=True)
+        if self.vts_source in ('visionts_long', 'mstl'):
+            y, m = (self._mstl_target(batch_x, f_dim) if self.vts_source == 'mstl'
+                    else self._cached_forecast(batch_x, f_dim, allow_missing=True))
             if m.sum() == 0:
                 return outputs.sum() * 0.0
             m = m.view(-1, 1, 1).to(outputs.dtype)
