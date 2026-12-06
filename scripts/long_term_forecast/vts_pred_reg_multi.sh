@@ -24,7 +24,7 @@ DATASETS="${DATASETS:-ETTh1 ETTh2 exchange_rate}"
 HORIZONS="${HORIZONS:-}"             # empty = each dataset's standard horizons
 LAMBDAS="${LAMBDAS:-0 1.0}"          # 0 = baseline; 1.0 = reg (best from the sweep)
 VTS_RENDER="${VTS_RENDER:-mv}"       # mv | ci
-SOURCE="${SOURCE:-visionts}"         # reg teacher: visionts | timesfm (CI) | timesfm_mv (joint multivariate) | visionts_long | wavelet
+SOURCE="${SOURCE:-visionts}"         # reg teacher: visionts | timesfm (CI) | timesfm_mv (joint multivariate) | visionts_long | wavelet | mstl
 WAVELET="${WAVELET:-sym5}"           # SOURCE=wavelet: PyWavelets wavelet name
 WAVELET_LEVEL="${WAVELET_LEVEL:-2}"  # SOURCE=wavelet: finest detail levels zeroed (1 mild ... 4 heavy)
 # Student channel-handling variants:
@@ -64,6 +64,16 @@ get_long() { case "$1" in
   traffic)          echo "2880|24" ;;
   national_illness) echo "104|52" ;;
   *) echo "NO long-context teacher setting for: $1" >&2; return 1 ;; esac; }
+
+# SOURCE=mstl: MSTL seasonal periods per dataset (daily, weekly in time steps); the
+# target (trend + seasonal) is precomputed by scripts/long_term_forecast/precompute_mstl.sh.
+get_mstl() { case "$1" in
+  ETTh1|ETTh2|electricity|traffic) echo "24,168" ;;
+  ETTm1|ETTm2)      echo "96,672" ;;
+  weather)          echo "144,1008" ;;
+  exchange_rate)    echo "7,30" ;;
+  national_illness) echo "52" ;;
+  *) echo "NO MSTL periods for: $1" >&2; return 1 ;; esac; }
 
 # Student-specific run.py flags (everything except data/seq/pred/reg args).
 # Hyperparameters follow the official scripts in scripts/long_term_forecast/*_script.
@@ -127,6 +137,9 @@ run_one() {
       local tT tP; IFS='|' read -r tT tP <<< "$(get_long "$ds")" || return 1
       P="$tP"
       reg_args="--vts_pred_reg --vts_pred_reg_weight $lam --vts_pred_source visionts_long --vts_teacher_seq_len $tT --vts_pred_periodicity $P"
+    elif [ "$SOURCE" = "mstl" ]; then
+      local mp; mp="$(get_mstl "$ds")" || return 1
+      reg_args="--vts_pred_reg --vts_pred_reg_weight $lam --vts_pred_source mstl --mstl_periods $mp"
     elif [ "$SOURCE" = "wavelet" ]; then
       reg_args="--vts_pred_reg --vts_pred_reg_weight $lam --vts_pred_source wavelet --wavelet $WAVELET --wavelet_level $WAVELET_LEVEL"
     else
@@ -135,6 +148,7 @@ run_one() {
     if [ "$SOURCE" = "wavelet" ]; then
       tag="wav${WAVELET_LEVEL}reg${lam}"; [ "$WAVELET" != "sym5" ] && tag="wav${WAVELET}${WAVELET_LEVEL}reg${lam}"
     elif [ "$SOURCE" = "visionts_long" ]; then tag="vtsreglong${lam}"
+    elif [ "$SOURCE" = "mstl" ]; then tag="mstlreg${lam}"
     elif [ "$SOURCE" = "timesfm_mv" ]; then tag="tfmmvreg${lam}"
     elif [ "$SOURCE" = "timesfm" ]; then tag="tfmreg${lam}"
     elif [ "$VTS_RENDER" = "ci" ]; then tag="vtsregci${lam}"
