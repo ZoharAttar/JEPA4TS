@@ -259,7 +259,7 @@ if __name__ == '__main__':
     parser.add_argument('--vts_pred_render', type=str, default='mv', choices=['mv', 'ci'],
                         help='Teacher forecast rendering: mv (colorized multivariate) | ci (per-variable)')
     parser.add_argument('--vts_pred_source', type=str, default='visionts',
-                        choices=['visionts', 'timesfm', 'timesfm_mv', 'visionts_long', 'wavelet'],
+                        choices=['visionts', 'timesfm', 'timesfm_mv', 'visionts_long', 'wavelet', 'mstl'],
                         help='Reg teacher: visionts (VisionTS++, on-the-fly) | timesfm (precomputed, '
                              'univariate/CI) | timesfm_mv (precomputed, joint multivariate) | '
                              'visionts_long (precomputed VisionTS++ MV with a longer teacher look-back)')
@@ -269,6 +269,8 @@ if __name__ == '__main__':
                         help='wavelet source: number of finest detail levels zeroed (more = smoother)')
     parser.add_argument('--wavelet_mode', type=str, default='symmetric',
                         help='wavelet source: PyWavelets signal-extension mode')
+    parser.add_argument('--mstl_periods', type=str, default='',
+                        help="mstl source: comma-separated MSTL periods of the precomputed target, e.g. '24,168'")
     parser.add_argument('--vts_teacher_seq_len', type=int, default=0,
                         help="visionts_long only: teacher look-back (e.g. 2304 for ETTm1); the "
                              "student keeps --seq_len")
