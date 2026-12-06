@@ -4,7 +4,8 @@ Plot the prediction-regularizer TARGETS against the ground truth on train window
 For each chosen train window (student look-back 96), one figure with one subplot per
 variable shows:
     input history (gray) | ground truth future, wav1, wav2, wav3 (wavelet-smoothed truth),
-    VisionTS++ CI forecast, VisionTS++ MV forecast, TimesFM CI / MV forecasts
+    VisionTS++ CI forecast, VisionTS++ MV forecast, TimesFM CI / MV forecasts,
+    MSTL (trend + seasonal of the true series, residual dropped)
 All series are in the same scaled space the student is trained in. Targets are built
 exactly as in exp_long_term_forecasting.py (_wavelet_smooth_label / _vts_forecast /
 _cached_forecast). TimesFM is not run here (it lives in the separate `tfm` env): its
@@ -12,6 +13,8 @@ forecasts are read from the precomputed teacher caches
 ({root}/timesfm_forecast_{stem}_{pred_len} and timesfm_mv_forecast_...) by the md5 hash
 of the input window, as in training. A missing cache is skipped with a warning;
 missing entries are NaN (gaps in the plot, ignored in the summary).
+MSTL is read from the table written by utils/precompute_mstl_target.py (same lookup
+as SOURCE=mstl in training); skipped with a warning if it was not precomputed.
 
 Also prints, over many train windows, each target's MSE/MAE to the truth and its
 roughness (mean |y[t+1]-y[t]|), to put numbers on what the plots show.
@@ -37,7 +40,12 @@ if project_root not in sys.path:
 from utils.eval_visionts_baseline import DATASET_CONFIGS, DEVICE, load_visionts_forecaster  # noqa: E402
 
 COLORS = {'truth': 'black', 'wav1': '#9ecae1', 'wav2': '#4292c6', 'wav3': '#08306b',
-          'VTS CI': '#e6550d', 'VTS MV': '#31a354', 'TFM CI': '#c51b8a', 'TFM MV': '#756bb1'}
+          'VTS CI': '#e6550d', 'VTS MV': '#31a354', 'TFM CI': '#c51b8a', 'TFM MV': '#756bb1',
+          'MSTL': '#bf9b00'}
+# Same periods as get_mstl() in scripts/long_term_forecast/vts_pred_reg_multi.sh.
+MSTL_PERIODS = {'ETTh1': '24,168', 'ETTh2': '24,168', 'electricity': '24,168', 'traffic': '24,168',
+                'ETTm1': '96,672', 'ETTm2': '96,672', 'weather': '144,1008',
+                'exchange_rate': '7,30', 'national_illness': '52'}
 TFM_CACHES = {'TFM CI': 'timesfm_forecast', 'TFM MV': 'timesfm_mv_forecast'}
 
 
@@ -84,11 +92,35 @@ def cached_forecast(cache_dir, x, pred_len):
     return y, found
 
 
-def build_targets(x, y, models, pred_len, batch_size, caches=None):
+def load_mstl(path):
+    """MSTL table -> (y_mstl [T, N], {window hash: start index})."""
+    z = np.load(path)
+    idx = {}
+    for i, h in enumerate(z['hashes']):
+        idx.setdefault(str(h), i)
+    return z['y_mstl'].astype(np.float32), idx
+
+
+def mstl_target(table, x, pred_len):
+    """Same lookup as Exp_Long_Term_Forecast._mstl_target. x: [B,L,N] -> [B,P,N] (NaN if missing)."""
+    import hashlib
+    y_mstl, idx = table
+    B, L, N = x.shape
+    y = np.full((B, pred_len, N), np.nan, dtype=np.float32)
+    for b in range(B):
+        i = idx.get(hashlib.md5(np.ascontiguousarray(x[b], dtype=np.float32).tobytes()).hexdigest()[:16])
+        if i is not None and i + L + pred_len <= y_mstl.shape[0]:
+            y[b] = y_mstl[i + L:i + L + pred_len]
+    return y
+
+
+def build_targets(x, y, models, pred_len, batch_size, caches=None, mstl=None):
     """x: [B,L,N], y: [B,P,N] numpy -> dict name -> [B,P,N] numpy."""
     out = {'truth': y}
     for lvl in (1, 2, 3):
         out[f'wav{lvl}'] = wavelet_smooth(x, y, lvl)
+    if mstl is not None:
+        out['MSTL'] = mstl_target(mstl, x, pred_len)
     for name, (model, ci) in models.items():
         parts = []
         for s in range(0, x.shape[0], batch_size):
@@ -117,6 +149,8 @@ def main():
     p.add_argument('--ckpt_dir', type=str, default='./hf_models/VisionTSpp')
     p.add_argument('--batch_size', type=int, default=64)
     p.add_argument('--out_dir', type=str, default='./plots/reg_targets')
+    p.add_argument('--mstl_periods', type=str, default=None,
+                   help='MSTL periods of the precomputed target (default: per-dataset, as in training)')
     args = p.parse_args()
 
     import matplotlib
@@ -153,10 +187,17 @@ def main():
         else:
             print(f"[warn] {name} skipped: no cache {d} (run utils/precompute_timesfm_forecast.py)")
 
+    from utils.precompute_mstl_target import mstl_cache_path
+    mp = args.mstl_periods or MSTL_PERIODS.get(args.dataset, '')
+    mpath = mstl_cache_path(cfg['root_path'], stem, args.seq_len, tuple(int(v) for v in mp.split(',') if v))
+    mstl = load_mstl(mpath) if os.path.exists(mpath) else None
+    if mstl is None:
+        print(f"[warn] MSTL skipped: no table {mpath} (run scripts/long_term_forecast/precompute_mstl.sh)")
+
     # ── Summary over many train windows ────────────────────────────────────────
     stat_idx = np.linspace(0, n - 1, min(args.n_stats, n)).astype(int)
     x, y = get(stat_idx)
-    T = build_targets(x, y, models, args.pred_len, args.batch_size, caches)
+    T = build_targets(x, y, models, args.pred_len, args.batch_size, caches, mstl)
     print(f"\n{args.dataset}  pred_len={args.pred_len}  train windows={len(stat_idx)} of {n}")
     print("target\tMSE_to_truth\tMAE_to_truth\troughness")
     for k, v in T.items():
@@ -166,7 +207,7 @@ def main():
     # ── Plots ──────────────────────────────────────────────────────────────────
     idx = args.indices if args.indices else np.linspace(0, n - 1, args.n_windows + 2).astype(int)[1:-1]
     x, y = get(idx)
-    T = build_targets(x, y, models, args.pred_len, args.batch_size, caches)
+    T = build_targets(x, y, models, args.pred_len, args.batch_size, caches, mstl)
     cols = train_set.data_x.shape[1] if hasattr(train_set, 'data_x') else y.shape[2]
     names = None
     try:
