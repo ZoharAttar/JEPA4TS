@@ -24,7 +24,10 @@ DATASETS="${DATASETS:-ETTh1 ETTh2 exchange_rate}"
 HORIZONS="${HORIZONS:-}"             # empty = each dataset's standard horizons
 LAMBDAS="${LAMBDAS:-0 1.0}"          # 0 = baseline; 1.0 = reg (best from the sweep)
 VTS_RENDER="${VTS_RENDER:-mv}"       # mv | ci
-SOURCE="${SOURCE:-visionts}"         # reg teacher: visionts | timesfm (CI) | timesfm_mv (joint multivariate) | chronos (CI) | chronos_mv | visionts_long | wavelet | mstl
+SOURCE="${SOURCE:-visionts}"         # reg teacher: visionts | timesfm (CI) | timesfm_mv (joint multivariate) | chronos (CI) | chronos_mv | visionts_long | wavelet | mstl | mstl_fc (input-only MSTL forecast)
+MSTL_CONTEXT="${MSTL_CONTEXT:-long}"  # SOURCE=mstl_fc: long (get_long look-back; student seq_len if none) | student
+MSTL_STRIDE="${MSTL_STRIDE:-1}"       # SOURCE=mstl_fc: stride of the precomputed windows (must match the precompute)
+MSTL_TREND="${MSTL_TREND:-flat}"      # SOURCE=mstl_fc: flat | linear
 CHRONOS_MODEL="${CHRONOS_MODEL:-chronos-2}"  # SOURCE=chronos*: short HF name of the cached teacher (chronos-2 | chronos-3-base ...)
 LONG_MODE="${LONG_MODE:-cache}"      # SOURCE=visionts_long: cache (precomputed) | live (on-the-fly, no disk)
 WAVELET="${WAVELET:-sym5}"           # SOURCE=wavelet: PyWavelets wavelet name
@@ -76,6 +79,12 @@ get_mstl() { case "$1" in
   exchange_rate)    echo "7,30" ;;
   national_illness) echo "52" ;;
   *) echo "NO MSTL periods for: $1" >&2; return 1 ;; esac; }
+
+# SOURCE=mstl_fc: history the input-only MSTL forecaster sees (ds, student seq_len).
+mstl_fc_context() {
+  if [ "$MSTL_CONTEXT" = "long" ] && get_long "$1" >/dev/null 2>&1; then
+    local t; IFS='|' read -r t _ <<< "$(get_long "$1")"; echo "$t"
+  else echo "$2"; fi; }
 
 # Student-specific run.py flags (everything except data/seq/pred/reg args).
 # Hyperparameters follow the official scripts in scripts/long_term_forecast/*_script.
@@ -146,6 +155,10 @@ run_one() {
     elif [ "$SOURCE" = "mstl" ]; then
       local mp; mp="$(get_mstl "$ds")" || return 1
       reg_args="--vts_pred_reg --vts_pred_reg_weight $lam --vts_pred_source mstl --mstl_periods $mp"
+    elif [ "$SOURCE" = "mstl_fc" ]; then
+      local mp; mp="$(get_mstl "$ds")" || return 1
+      local fcT; fcT="$(mstl_fc_context "$ds" "$seq")"
+      reg_args="--vts_pred_reg --vts_pred_reg_weight $lam --vts_pred_source mstl_fc --mstl_periods $mp --mstl_fc_context $fcT --mstl_fc_stride $MSTL_STRIDE --mstl_fc_trend $MSTL_TREND"
     elif [ "$SOURCE" = "chronos" ] || [ "$SOURCE" = "chronos_mv" ]; then
       reg_args="--vts_pred_reg --vts_pred_reg_weight $lam --vts_pred_source $SOURCE --chronos_model $CHRONOS_MODEL"
     elif [ "$SOURCE" = "wavelet" ]; then
@@ -157,6 +170,9 @@ run_one() {
       tag="wav${WAVELET_LEVEL}reg${lam}"; [ "$WAVELET" != "sym5" ] && tag="wav${WAVELET}${WAVELET_LEVEL}reg${lam}"
     elif [ "$SOURCE" = "visionts_long" ]; then tag="vtsreglong${lam}"
     elif [ "$SOURCE" = "mstl" ]; then tag="mstlreg${lam}"
+    elif [ "$SOURCE" = "mstl_fc" ]; then
+      tag="mstlfc$(mstl_fc_context "$ds" "$seq")"; [ "$MSTL_TREND" = "linear" ] && tag="${tag}lin"
+      [ "$MSTL_STRIDE" != "1" ] && tag="${tag}s${MSTL_STRIDE}"; tag="${tag}reg${lam}"
     elif [ "$SOURCE" = "timesfm_mv" ]; then tag="tfmmvreg${lam}"
     elif [ "$SOURCE" = "timesfm" ]; then tag="tfmreg${lam}"
     elif [ "$SOURCE" = "chronos" ] || [ "$SOURCE" = "chronos_mv" ]; then

@@ -65,6 +65,32 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             self.vts_reg_weight = getattr(args, 'vts_pred_reg_weight', 1.0)
             print(f"[pred-reg] source=mstl (periods={periods}, trend+seasonal), weight="
                   f"{self.vts_reg_weight}, target={path} ({len(self.mstl_idx)} windows)")
+        elif self.vts_reg and self.vts_source == 'mstl_fc':
+            # 'mstl_fc' = input-only MSTL FORECAST as the teacher (no foundation model):
+            # MSTL fit on the history ending where the student's window ends (context T),
+            # trend held flat (or linear) + each seasonal's last cycle repeated.
+            # Components precomputed by utils/precompute_mstl_forecast.py (any horizon).
+            from utils.precompute_mstl_forecast import mstl_fc_cache_path
+            stem = os.path.splitext(os.path.basename(args.data_path))[0]
+            req = tuple(int(v) for v in str(getattr(args, 'mstl_periods', '')).split(',') if v)
+            T = getattr(args, 'mstl_fc_context', 0) or args.seq_len
+            stride = getattr(args, 'mstl_fc_stride', 1)
+            path = mstl_fc_cache_path(args.root_path, stem, args.seq_len, T, req, stride)
+            if not os.path.exists(path):
+                raise ValueError(f"MSTL forecast cache not found: {path}\n   Run utils/precompute_mstl_forecast.py "
+                                 f"--dataset <name> --periods {','.join(map(str, req))} --seq_len {args.seq_len} "
+                                 f"--context {T} --stride {stride} first!")
+            z = np.load(path)
+            self.mfc_periods = [int(q) for q in z['periods']]
+            self.mfc_trend = torch.from_numpy(z['trend']).float()                     # [M, N]
+            self.mfc_slope = torch.from_numpy(z['slope']).float()                     # [M, N]
+            self.mfc_seas = [torch.from_numpy(z[f'seas_{q}']).float() for q in self.mfc_periods]  # [M, p, N]
+            self.mfc_linear = getattr(args, 'mstl_fc_trend', 'flat') == 'linear'
+            self.mfc_idx = {str(h): r for r, h in enumerate(z['hashes'])}
+            self.vts_reg_weight = getattr(args, 'vts_pred_reg_weight', 1.0)
+            print(f"[pred-reg] source=mstl_fc (input-only MSTL forecast, context={T}, periods="
+                  f"{tuple(self.mfc_periods)}, trend={'linear' if self.mfc_linear else 'flat'}, stride={stride}), "
+                  f"weight={self.vts_reg_weight}, cache={path} ({len(self.mfc_idx)} windows)")
         elif self.vts_reg and (self.vts_source.startswith(('timesfm', 'chronos')) or self.vts_source == 'visionts_long'):
             import os as _os
             stem = _os.path.splitext(_os.path.basename(args.data_path))[0]
@@ -274,6 +300,30 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         y = smooth[:, -lab.shape[1]:, :]
         return torch.from_numpy(np.ascontiguousarray(y)).to(batch_y.device).float()
 
+    def _mstl_fc_target(self, batch_x, f_dim):
+        """Input-only MSTL forecast rebuilt from cached components, looked up by input hash.
+        batch_x: [B, seq_len, N] -> (y [B, pred_len, N'], mask [B]); mask 0 for windows
+        without a forecast (too little history, or skipped by the stride)."""
+        import hashlib
+        x = batch_x.detach().cpu().numpy().astype(np.float32)
+        P = self.args.pred_len
+        N = self.mfc_trend.shape[1]
+        h = torch.arange(P)
+        ys, mask = [], []
+        for b in range(x.shape[0]):
+            r = self.mfc_idx.get(hashlib.md5(x[b].tobytes()).hexdigest()[:16])
+            if r is None:
+                ys.append(torch.zeros(P, N)); mask.append(0.0)
+                continue
+            y = self.mfc_trend[r].unsqueeze(0).expand(P, N).clone()
+            if self.mfc_linear:
+                y = y + (h + 1).float().unsqueeze(1) * self.mfc_slope[r].unsqueeze(0)
+            for q, S in zip(self.mfc_periods, self.mfc_seas):
+                y = y + S[r][h % q]
+            ys.append(y); mask.append(1.0)
+        y = torch.stack(ys, dim=0).to(batch_x.device)[:, :, f_dim:]
+        return y, torch.tensor(mask, device=batch_x.device)
+
     def _mstl_target(self, batch_x, f_dim):
         """MSTL trend+seasonal target for each train window, looked up by input hash.
 
@@ -300,9 +350,11 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         if self.vts_source == 'wavelet':
             y = self._wavelet_smooth_label(batch_x, batch_y, f_dim)
             return nn.functional.mse_loss(outputs, y.to(outputs.dtype))
-        if self.vts_source in ('visionts_long', 'mstl', 'visionts_long_live'):
+        if self.vts_source in ('visionts_long', 'mstl', 'visionts_long_live', 'mstl_fc'):
             if self.vts_source == 'mstl':
                 y, m = self._mstl_target(batch_x, f_dim)
+            elif self.vts_source == 'mstl_fc':
+                y, m = self._mstl_fc_target(batch_x, f_dim)
             elif self.vts_source == 'visionts_long_live':
                 y, m = self._live_long_forecast(batch_x, f_dim)
             else:

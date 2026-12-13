@@ -260,7 +260,7 @@ if __name__ == '__main__':
                         help='Teacher forecast rendering: mv (colorized multivariate) | ci (per-variable)')
     parser.add_argument('--vts_pred_source', type=str, default='visionts',
                         choices=['visionts', 'timesfm', 'timesfm_mv', 'chronos', 'chronos_mv',
-                                 'visionts_long', 'visionts_long_live', 'wavelet', 'mstl'],
+                                 'visionts_long', 'visionts_long_live', 'wavelet', 'mstl', 'mstl_fc'],
                         help='Reg teacher: visionts (VisionTS++, on-the-fly) | timesfm (precomputed, '
                              'univariate/CI) | timesfm_mv (precomputed, joint multivariate) | '
                              'visionts_long (precomputed VisionTS++ MV with a longer teacher look-back)')
@@ -273,6 +273,12 @@ if __name__ == '__main__':
                         help='wavelet source: number of finest detail levels zeroed (more = smoother)')
     parser.add_argument('--wavelet_mode', type=str, default='symmetric',
                         help='wavelet source: PyWavelets signal-extension mode')
+    parser.add_argument('--mstl_fc_context', type=int, default=0,
+                        help='mstl_fc source: history MSTL sees (0 = student seq_len)')
+    parser.add_argument('--mstl_fc_stride', type=int, default=1,
+                        help='mstl_fc source: stride of the precomputed windows (others masked)')
+    parser.add_argument('--mstl_fc_trend', type=str, default='flat', choices=['flat', 'linear'],
+                        help='mstl_fc source: trend extrapolation')
     parser.add_argument('--mstl_periods', type=str, default='',
                         help="mstl source: comma-separated MSTL periods of the precomputed target, e.g. '24,168'")
     parser.add_argument('--vts_teacher_seq_len', type=int, default=0,
