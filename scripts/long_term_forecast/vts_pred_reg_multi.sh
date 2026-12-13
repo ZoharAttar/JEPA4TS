@@ -24,7 +24,8 @@ DATASETS="${DATASETS:-ETTh1 ETTh2 exchange_rate}"
 HORIZONS="${HORIZONS:-}"             # empty = each dataset's standard horizons
 LAMBDAS="${LAMBDAS:-0 1.0}"          # 0 = baseline; 1.0 = reg (best from the sweep)
 VTS_RENDER="${VTS_RENDER:-mv}"       # mv | ci
-SOURCE="${SOURCE:-visionts}"         # reg teacher: visionts | timesfm (CI) | timesfm_mv (joint multivariate) | visionts_long | wavelet | mstl
+SOURCE="${SOURCE:-visionts}"         # reg teacher: visionts | timesfm (CI) | timesfm_mv (joint multivariate) | chronos (CI) | chronos_mv | visionts_long | wavelet | mstl
+CHRONOS_MODEL="${CHRONOS_MODEL:-chronos-2}"  # SOURCE=chronos*: short HF name of the cached teacher (chronos-2 | chronos-3-base ...)
 LONG_MODE="${LONG_MODE:-cache}"      # SOURCE=visionts_long: cache (precomputed) | live (on-the-fly, no disk)
 WAVELET="${WAVELET:-sym5}"           # SOURCE=wavelet: PyWavelets wavelet name
 WAVELET_LEVEL="${WAVELET_LEVEL:-2}"  # SOURCE=wavelet: finest detail levels zeroed (1 mild ... 4 heavy)
@@ -145,6 +146,8 @@ run_one() {
     elif [ "$SOURCE" = "mstl" ]; then
       local mp; mp="$(get_mstl "$ds")" || return 1
       reg_args="--vts_pred_reg --vts_pred_reg_weight $lam --vts_pred_source mstl --mstl_periods $mp"
+    elif [ "$SOURCE" = "chronos" ] || [ "$SOURCE" = "chronos_mv" ]; then
+      reg_args="--vts_pred_reg --vts_pred_reg_weight $lam --vts_pred_source $SOURCE --chronos_model $CHRONOS_MODEL"
     elif [ "$SOURCE" = "wavelet" ]; then
       reg_args="--vts_pred_reg --vts_pred_reg_weight $lam --vts_pred_source wavelet --wavelet $WAVELET --wavelet_level $WAVELET_LEVEL"
     else
@@ -156,6 +159,10 @@ run_one() {
     elif [ "$SOURCE" = "mstl" ]; then tag="mstlreg${lam}"
     elif [ "$SOURCE" = "timesfm_mv" ]; then tag="tfmmvreg${lam}"
     elif [ "$SOURCE" = "timesfm" ]; then tag="tfmreg${lam}"
+    elif [ "$SOURCE" = "chronos" ] || [ "$SOURCE" = "chronos_mv" ]; then
+      local ct="chr${CHRONOS_MODEL#chronos-}"; ct="${ct//-/}"          # chronos-2 -> chr2, chronos-3-base -> chr3base
+      [ "$SOURCE" = "chronos_mv" ] && ct="${ct}mv"
+      tag="${ct}reg${lam}"
     elif [ "$VTS_RENDER" = "ci" ]; then tag="vtsregci${lam}"
     else tag="vtsreg${lam}"; fi
   fi

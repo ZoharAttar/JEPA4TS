@@ -259,11 +259,14 @@ if __name__ == '__main__':
     parser.add_argument('--vts_pred_render', type=str, default='mv', choices=['mv', 'ci'],
                         help='Teacher forecast rendering: mv (colorized multivariate) | ci (per-variable)')
     parser.add_argument('--vts_pred_source', type=str, default='visionts',
-                        choices=['visionts', 'timesfm', 'timesfm_mv', 'visionts_long', 'visionts_long_live',
-                                 'wavelet', 'mstl'],
+                        choices=['visionts', 'timesfm', 'timesfm_mv', 'chronos', 'chronos_mv',
+                                 'visionts_long', 'visionts_long_live', 'wavelet', 'mstl'],
                         help='Reg teacher: visionts (VisionTS++, on-the-fly) | timesfm (precomputed, '
                              'univariate/CI) | timesfm_mv (precomputed, joint multivariate) | '
                              'visionts_long (precomputed VisionTS++ MV with a longer teacher look-back)')
+    parser.add_argument('--chronos_model', type=str, default='chronos-2',
+                        help="chronos / chronos_mv source: short HF name of the cached teacher "
+                             "(chronos-2, chronos-3-base, ...)")
     parser.add_argument('--wavelet', type=str, default='sym5',
                         help="wavelet source: PyWavelets wavelet name (e.g. sym5, db4, haar)")
     parser.add_argument('--wavelet_level', type=int, default=2,

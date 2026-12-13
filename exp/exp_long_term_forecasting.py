@@ -65,7 +65,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
             self.vts_reg_weight = getattr(args, 'vts_pred_reg_weight', 1.0)
             print(f"[pred-reg] source=mstl (periods={periods}, trend+seasonal), weight="
                   f"{self.vts_reg_weight}, target={path} ({len(self.mstl_idx)} windows)")
-        elif self.vts_reg and (self.vts_source.startswith('timesfm') or self.vts_source == 'visionts_long'):
+        elif self.vts_reg and (self.vts_source.startswith(('timesfm', 'chronos')) or self.vts_source == 'visionts_long'):
             import os as _os
             stem = _os.path.splitext(_os.path.basename(args.data_path))[0]
             if self.vts_source == 'visionts_long':
@@ -75,6 +75,15 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                     args.root_path, f"visionts_long_forecast_{stem}_T{T}_P{P}_{args.pred_len}")
                 hint = (f"utils/precompute_visionts_long_forecast.py --dataset {stem} "
                         f"--pred_len {args.pred_len} --teacher_seq_len {T} --periodicity {P}")
+            elif self.vts_source.startswith('chronos'):
+                # 'chronos' (CI) / 'chronos_mv' (joint multivariate): precomputed Chronos-2/3
+                # forecasts, cache per model (--chronos_model = short HF name).
+                mode = 'mv' if self.vts_source == 'chronos_mv' else 'ci'
+                cm = getattr(args, 'chronos_model', 'chronos-2')
+                prefix = "chronos_mv_forecast" if mode == 'mv' else "chronos_forecast"
+                self.fc_cache = _os.path.join(args.root_path, f"{prefix}_{cm}_{stem}_{args.pred_len}")
+                hint = (f"utils/precompute_chronos_forecast.py --dataset {stem} "
+                        f"--pred_len {args.pred_len} --mode {mode} --model amazon/{cm}")
             else:
                 prefix = "timesfm_mv_forecast" if self.vts_source == 'timesfm_mv' else "timesfm_forecast"
                 mode = 'mv' if self.vts_source == 'timesfm_mv' else 'ci'
@@ -147,7 +156,7 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         'ci': fold vars into the batch, forecast each variable on its own image.
         Forced to fp32 (autocast disabled) for a stable teacher target.
         """
-        if self.vts_source.startswith('timesfm'):
+        if self.vts_source.startswith(('timesfm', 'chronos')):
             return self._cached_forecast(batch_x, f_dim)[0]
         with torch.no_grad(), torch.cuda.amp.autocast(enabled=False):
             x = batch_x.float()
