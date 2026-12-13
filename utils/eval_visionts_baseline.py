@@ -50,6 +50,20 @@ DATASET_CONFIGS = {
               'freq': 'h', 'periodicity': 24},
     'exchange_rate': {'data': 'custom', 'root_path': './dataset/exchange_rate/',
                       'data_path': 'exchange_rate.csv', 'freq': 'd', 'periodicity': 1},
+    # Default periodicity = the one the look-back-96 reg teacher used (get_ds in
+    # vts_pred_reg_multi.sh), so the default run measures that exact teacher.
+    'ETTm1': {'data': 'ETTm1', 'root_path': './dataset/ETT-small/', 'data_path': 'ETTm1.csv',
+              'freq': 't', 'periodicity': 24},
+    'ETTm2': {'data': 'ETTm2', 'root_path': './dataset/ETT-small/', 'data_path': 'ETTm2.csv',
+              'freq': 't', 'periodicity': 24},
+    'weather': {'data': 'custom', 'root_path': './dataset/weather/', 'data_path': 'weather.csv',
+                'freq': 'h', 'periodicity': 24},
+    'electricity': {'data': 'custom', 'root_path': './dataset/electricity/',
+                    'data_path': 'electricity.csv', 'freq': 'h', 'periodicity': 24},
+    'traffic': {'data': 'custom', 'root_path': './dataset/traffic/', 'data_path': 'traffic.csv',
+                'freq': 'h', 'periodicity': 24},
+    'national_illness': {'data': 'custom', 'root_path': './dataset/illness/',
+                         'data_path': 'national_illness.csv', 'freq': 'h', 'periodicity': 4},
 }
 
 ARCH_DIM = {'mae_base': 768, 'mae_large': 1024, 'mae_huge': 1280}
@@ -70,12 +84,29 @@ def load_visionts_forecaster(arch, ckpt_path, ckpt_dir, color, device):
 
 
 @torch.no_grad()
-def forecast_mv(model, batch_x, pred_len):
-    """Colorized multivariate: feed all variables at once -> [B, pred_len, N]."""
-    y = model.forward(batch_x)                 # quantile=True -> [median, quantile_list]
-    if isinstance(y, (list, tuple)):
-        y = y[0]
-    return y[:, -pred_len:, :]
+def forecast_mv(model, batch_x, pred_len, group=21, max_images=256):
+    """Multivariate: all variables in one image -> [B, pred_len, N].
+
+    Wide datasets (N > group, e.g. electricity 321 / traffic 862) are split into
+    channel groups of `group` variables, one image each, exactly like the reg teacher
+    (Exp_Long_Term_Forecast._vts_mv_grouped). N <= group is a single image (unchanged).
+    """
+    def fwd(inp):
+        out = model.forward(inp)               # quantile=True -> [median, quantile_list]
+        return out[0] if isinstance(out, (list, tuple)) else out
+    B, L, N = batch_x.shape
+    if N <= group:
+        return fwd(batch_x)[:, -pred_len:, :]
+    n_chunks = -(-N // group)
+    pad = n_chunks * group - N
+    x = batch_x
+    if pad:  # replicate the last channel, dropped below
+        x = torch.cat([x, x[..., -1:].expand(B, L, pad)], dim=-1)
+    xc = x.reshape(B, L, n_chunks, group).permute(0, 2, 1, 3).reshape(B * n_chunks, L, group)
+    y = torch.cat([fwd(xc[s:s + max_images])[:, -pred_len:, :]
+                   for s in range(0, xc.shape[0], max_images)], dim=0)
+    y = y.reshape(B, n_chunks, pred_len, group).permute(0, 2, 1, 3).reshape(B, pred_len, n_chunks * group)
+    return y[..., :N]
 
 
 @torch.no_grad()
@@ -116,6 +147,8 @@ def main():
     p.add_argument('--align_const', type=float, default=0.4)
     p.add_argument('--batch_size', type=int, default=32)
     p.add_argument('--var_chunk', type=int, default=64, help='CI mode: max var-images per encoder call')
+    p.add_argument('--mv_group', type=int, default=21,
+                   help='MV modes: max variables per image (same as the reg teacher)')
     p.add_argument('--results_file', type=str, default='result_visionts_baseline.txt')
     p.add_argument('--test_noise', type=float, default=None,
                    help='Robustness eval: Gaussian noise on the test INPUT window only, std = '
@@ -165,7 +198,7 @@ def main():
             batch_x = batch_x + (noise_pct / 100.0) * std_vec * noise
         true = batch_y[:, -args.pred_len:, :].float().to(DEVICE)
         if args.mode in ('mv', 'mvgray'):   # all variables packed into one image
-            pred = forecast_mv(model, batch_x, args.pred_len)
+            pred = forecast_mv(model, batch_x, args.pred_len, group=args.mv_group)
         else:
             pred = forecast_ci(model, batch_x, args.pred_len, var_chunk=args.var_chunk)
         diff = (pred - true)
