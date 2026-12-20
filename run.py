@@ -293,6 +293,24 @@ if __name__ == '__main__':
                         help='VisionTS++ backbone: mae_base | mae_large | mae_huge')
     parser.add_argument('--vts_pred_ckpt_dir', type=str, default='./hf_models/VisionTSpp',
                         help='Dir with visiontspp_*.ckpt (auto-download if absent)')
+    # Adaptive reg weight: per window, lambda_eff = vts_pred_reg_weight * w, w in [0, 1]
+    # from the window's forecastability (see Exp_Long_Term_Forecast._adaptive_weight).
+    parser.add_argument('--adaptive_lambda', type=str, default='none',
+                        choices=['none', 'snr', 'gate', 'snr_gate'],
+                        help='none = fixed lambda | snr = low-SNR windows get more reg | '
+                             'gate = reg off where the teacher is worse than naive | snr_gate = both')
+    parser.add_argument('--al_granularity', type=str, default='channel', choices=['channel', 'window'],
+                        help='adaptive weight per window x channel, or per window (pooled over channels)')
+    parser.add_argument('--al_period', type=int, default=0,
+                        help='seasonal-naive period for the SNR (0 or > seq_len = last-value persistence)')
+    parser.add_argument('--al_snr_lo', type=float, default=-4.0, help='SNR (dB) at/below which w_snr = 1')
+    parser.add_argument('--al_snr_hi', type=float, default=2.0, help='SNR (dB) at/above which w_snr = 0')
+    parser.add_argument('--al_gate_lo', type=float, default=1.0,
+                        help='teacher/naive MSE ratio at/below which gate = 1')
+    parser.add_argument('--al_gate_hi', type=float, default=1.5,
+                        help='teacher/naive MSE ratio at/above which gate = 0')
+    parser.add_argument('--al_sd_floor', type=float, default=0.1,
+                        help='floor on the per-window input std (RevIN space; data is standardized)')
 
     # VTSDecoderProbe (--model VTSDecoderProbe): PatchTST encoder -> MLP -> frozen
     # VisionTS++ pixel decoder -> forecast. Trains encoder+MLP with forecast MSE.

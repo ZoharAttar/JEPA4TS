@@ -343,28 +343,103 @@ class Exp_Long_Term_Forecast(Exp_Basic):
         y = torch.stack(ys, dim=0).to(batch_x.device)[:, :, f_dim:]
         return y, torch.tensor(mask, device=batch_x.device)
 
+    def _reg_target(self, batch_x, f_dim, batch_y=None):
+        """Teacher target of the prediction regularizer -> (y [B, P, N'], mask [B] or None).
+        mask (masked sources only) is 0 for windows without a teacher forecast."""
+        if self.vts_source == 'wavelet':
+            return self._wavelet_smooth_label(batch_x, batch_y, f_dim), None
+        if self.vts_source == 'mstl':
+            return self._mstl_target(batch_x, f_dim)
+        if self.vts_source == 'mstl_fc':
+            return self._mstl_fc_target(batch_x, f_dim)
+        if self.vts_source == 'visionts_long_live':
+            return self._live_long_forecast(batch_x, f_dim)
+        if self.vts_source == 'visionts_long':
+            return self._cached_forecast(batch_x, f_dim, allow_missing=True)
+        return self._vts_forecast(batch_x, f_dim), None
+
     def _reg_term(self, outputs, batch_x, f_dim, batch_y=None):
         """Prediction-regularizer MSE between the student forecast and the teacher's.
-        For 'visionts_long', samples without a teacher forecast are masked out.
-        For 'wavelet', the target is the wavelet-smoothed true label."""
-        if self.vts_source == 'wavelet':
-            y = self._wavelet_smooth_label(batch_x, batch_y, f_dim)
-            return nn.functional.mse_loss(outputs, y.to(outputs.dtype))
-        if self.vts_source in ('visionts_long', 'mstl', 'visionts_long_live', 'mstl_fc'):
-            if self.vts_source == 'mstl':
-                y, m = self._mstl_target(batch_x, f_dim)
-            elif self.vts_source == 'mstl_fc':
-                y, m = self._mstl_fc_target(batch_x, f_dim)
-            elif self.vts_source == 'visionts_long_live':
-                y, m = self._live_long_forecast(batch_x, f_dim)
-            else:
-                y, m = self._cached_forecast(batch_x, f_dim, allow_missing=True)
-            if m.sum() == 0:
-                return outputs.sum() * 0.0
-            m = m.view(-1, 1, 1).to(outputs.dtype)
-            sq = (outputs - y.to(outputs.dtype)) ** 2 * m
-            return sq.sum() / (m.sum() * outputs.shape[1] * outputs.shape[2])
-        return nn.functional.mse_loss(outputs, self._vts_forecast(batch_x, f_dim).to(outputs.dtype))
+        Masked sources ('visionts_long', 'mstl', ...): windows without a teacher forecast
+        are left out. --adaptive_lambda != none: each window (or window x channel) gets a
+        weight in [0, 1] from its forecastability (see _adaptive_weight)."""
+        y, m = self._reg_target(batch_x, f_dim, batch_y)
+        y = y.to(outputs.dtype)
+        B, P, N = outputs.shape
+        m = torch.ones(B, device=outputs.device) if m is None else m.to(outputs.device).float()
+        if m.sum() == 0:
+            return outputs.sum() * 0.0
+        w = m.view(-1, 1, 1)
+        if getattr(self.args, 'adaptive_lambda', 'none') != 'none' and batch_y is not None:
+            w_ad = self._adaptive_weight(batch_x[:, :, f_dim:], batch_y, y)       # [B, 1, N or 1]
+            self._al_track(w_ad, m)
+            w = w * w_ad.to(outputs.dtype)
+        sq = (outputs - y) ** 2 * w
+        return sq.sum() / (m.sum() * P * N)
+
+    @torch.no_grad()
+    def _adaptive_weight(self, x, y, t):
+        """Per-window adaptive reg weight in [0, 1] (multiplies --vts_pred_reg_weight).
+
+        Everything is in RevIN space of the window's INPUT (std floored at --al_sd_floor):
+            snr_db = 10 log10( Var_h(Y) / MSE(Y, naive) )   naive = seasonal naive with
+                     --al_period if 0 < period <= seq_len, else last-value persistence
+            w_snr  = clip((snr_hi - snr_db) / (snr_hi - snr_lo), 0, 1)   low SNR -> 1
+            ratio  = MSE(Y, teacher) / MSE(Y, naive)
+            gate   = clip((gate_hi - ratio) / (gate_hi - gate_lo), 0, 1) teacher worse than
+                     naive -> 0
+        --adaptive_lambda: snr -> w_snr | gate -> gate | snr_gate -> w_snr * gate.
+        --al_granularity: channel (one weight per window x channel) | window (pooled).
+        Y is the TRUE horizon: allowed because the reg term is training-only.
+        x [B, L, N], y / t [B, P, N] -> [B, 1, N] (channel) or [B, 1, 1] (window).
+        """
+        a = self.args
+        x, y, t = x.float(), y.float(), t.float()
+        eps = 1e-8
+        mu = x.mean(1, keepdim=True)
+        sd = x.std(1, unbiased=False, keepdim=True).clamp_min(getattr(a, 'al_sd_floor', 0.1))
+        xz, yz, tz = (x - mu) / sd, (y - mu) / sd, (t - mu) / sd
+        L, P = x.shape[1], y.shape[1]
+        per = int(getattr(a, 'al_period', 0) or 0)
+        if 0 < per <= L:
+            idx = (L - per) + torch.arange(P, device=x.device) % per
+            naive = xz[:, idx, :]
+        else:
+            naive = xz[:, -1:, :].expand_as(yz)
+        S = yz.var(1, unbiased=False)                                  # [B, N]
+        e_n = ((yz - naive) ** 2).mean(1)
+        e_t = ((yz - tz) ** 2).mean(1)
+        if getattr(a, 'al_granularity', 'channel') == 'window':
+            S, e_n, e_t = S.mean(1, keepdim=True), e_n.mean(1, keepdim=True), e_t.mean(1, keepdim=True)
+        mode = a.adaptive_lambda
+        w = torch.ones_like(S)
+        if mode in ('snr', 'snr_gate'):
+            snr = 10 * torch.log10((S + eps) / (e_n + eps))
+            lo, hi = a.al_snr_lo, a.al_snr_hi
+            w = w * ((hi - snr) / (hi - lo)).clamp(0, 1)
+        if mode in ('gate', 'snr_gate'):
+            r = e_t / (e_n + eps)
+            lo, hi = a.al_gate_lo, a.al_gate_hi
+            w = w * ((hi - r) / (hi - lo)).clamp(0, 1)
+        return w.unsqueeze(1)
+
+    def _al_track(self, w, m):
+        """Accumulate adaptive-weight stats over windows that have a teacher (printed per epoch)."""
+        keep = m > 0
+        if keep.any():
+            wk = w[keep].float()
+            st = getattr(self, '_al_stats', None) or [0.0, 0.0, 0.0, 0]
+            st[0] += wk.sum().item(); st[1] += (wk == 0).sum().item(); st[2] += (wk == 1).sum().item()
+            st[3] += wk.numel()
+            self._al_stats = st
+
+    def _al_report(self, epoch):
+        st = getattr(self, '_al_stats', None)
+        if st and st[3]:
+            print(f"[adaptive-lambda] epoch {epoch}: mean w={st[0] / st[3]:.3f}  "
+                  f"w=0: {st[1] / st[3]:.1%}  w=1: {st[2] / st[3]:.1%}  "
+                  f"(mode={self.args.adaptive_lambda}, granularity={self.args.al_granularity})")
+        self._al_stats = None
 
     def _build_model(self):
         model = self.model_dict[self.args.model].Model(self.args).float()
@@ -503,6 +578,8 @@ class Exp_Long_Term_Forecast(Exp_Basic):
                     model_optim.step()
 
             print("Epoch: {} cost time: {}".format(epoch + 1, time.time() - epoch_time))
+            if self.vts_reg:
+                self._al_report(epoch + 1)
             train_loss = np.average(train_loss)
             vali_loss = self.vali(vali_data, vali_loader, criterion)
             test_loss = self.vali(test_data, test_loader, criterion)

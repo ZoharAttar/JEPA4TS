@@ -32,6 +32,11 @@ CHRONOS_MODEL="${CHRONOS_MODEL:-chronos-2}"  # SOURCE=chronos*: short HF name of
 LONG_MODE="${LONG_MODE:-cache}"      # SOURCE=visionts_long: cache (precomputed) | live (on-the-fly, no disk)
 WAVELET="${WAVELET:-sym5}"           # SOURCE=wavelet: PyWavelets wavelet name
 WAVELET_LEVEL="${WAVELET_LEVEL:-2}"  # SOURCE=wavelet: finest detail levels zeroed (1 mild ... 4 heavy)
+# Adaptive reg weight (any SOURCE): lambda_eff = LAMBDA * w per window, w in [0, 1].
+ADAPTIVE="${ADAPTIVE:-none}"         # none | snr (low SNR -> more reg) | gate (teacher worse than naive -> 0) | snr_gate
+AL_GRAN="${AL_GRAN:-channel}"        # channel (window x channel) | window (pooled over channels)
+AL_ARGS="${AL_ARGS:-}"               # extra thresholds, e.g. "--al_snr_lo -3 --al_snr_hi 1" (then set AL_TAG too)
+AL_TAG="${AL_TAG:-}"                 # suffix for non-default thresholds, so runs do not collide
 # Student channel-handling variants:
 TIMEMIXER_CI="${TIMEMIXER_CI:-1}"        # TimeMixer: 1 = channel-independent (default), 0 = channel-mixing
 DLINEAR_INDIVIDUAL="${DLINEAR_INDIVIDUAL:-0}"  # DLinear: 0 = shared weights (default), 1 = per-channel weights
@@ -54,6 +59,13 @@ get_ds() { case "$1" in
   exchange_rate)    echo "custom|./dataset/exchange_rate/|exchange_rate.csv|8|96|96 192 336 720|1" ;;
   national_illness) echo "custom|./dataset/illness/|national_illness.csv|7|36|24 36 48 60|4" ;;
   *) echo "UNKNOWN dataset: $1" >&2; return 1 ;; esac; }
+
+# Seasonal-naive period for the adaptive weight's SNR (the TRUE daily period in steps;
+# not the VisionTS++ P). 0 / longer than the look-back -> last-value persistence.
+al_period() { case "$1" in
+  ETTh1|ETTh2|electricity|traffic) echo 24 ;;
+  ETTm1|ETTm2) echo 96 ;;
+  *) echo 0 ;; esac; }   # weather (144 > 96), exchange_rate (no period), national_illness (52 > 36)
 
 # SOURCE=visionts_long: teacher look-back | periodicity per dataset, fixed in advance from
 # the VisionTS++ repo's zero-shot LTSF scripts (not tuned on test). The student keeps 96.
@@ -181,6 +193,10 @@ run_one() {
       tag="${ct}reg${lam}"
     elif [ "$VTS_RENDER" = "ci" ]; then tag="vtsregci${lam}"
     else tag="vtsreg${lam}"; fi
+    if [ "$ADAPTIVE" != "none" ]; then
+      reg_args="$reg_args --adaptive_lambda $ADAPTIVE --al_granularity $AL_GRAN --al_period $(al_period "$ds") $AL_ARGS"
+      tag="${tag}al${ADAPTIVE//_/}"; [ "$AL_GRAN" = "window" ] && tag="${tag}w"; tag="${tag}${AL_TAG}"
+    fi
   fi
 
   # Variant suffix so channel-mixing / per-channel runs get distinct model_ids.
