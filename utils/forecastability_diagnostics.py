@@ -4,7 +4,8 @@ No training, CPU only. Computed on the same (X, Y) train windows the student see
 
 All window metrics are in RevIN space (each window/channel normalized by ITS INPUT's
 mean/std), so level drift between windows and channel scales do not count as "signal":
-    Xz = (X - mu_x) / sd_x        Yz = (Y - mu_x) / sd_x
+    Xz = (X - mu_x) / sd_x        Yz = (Y - mu_x) / sd_x       sd_x floored at SD_FLOOR
+    flat_frac = share of window/channel pairs whose input std is below the floor
 
 Data metrics (one row per dataset x horizon):
     S                 E[Var_h(Yz)]   within-horizon signal energy
@@ -52,8 +53,12 @@ from utils.eval_timesfm_baseline import DATASET_CONFIGS  # noqa: E402
 PERIOD = {'ETTh1': 24, 'ETTh2': 24, 'ETTm1': 96, 'ETTm2': 96, 'weather': 144,
           'electricity': 24, 'traffic': 24, 'exchange_rate': None, 'national_illness': 52}
 EPS = 1e-8
+# Floor for the per-window input std. The loader's data is standardized per channel (global
+# std = 1), so 0.1 = 10% of the channel's scale. Without it, flat input windows (constant
+# channels in ETTh2 / electricity / exchange) divide by ~1e-8 and blow every mean up.
+SD_FLOOR = 0.1
 
-DATA_COLS = ['dataset', 'seq_len', 'H', 'windows', 'channels', 'period', 'S',
+DATA_COLS = ['dataset', 'seq_len', 'H', 'windows', 'channels', 'period', 'flat_frac', 'S',
              'snr_persist_db', 'snr_seas_db', 'snr_best_db', 'skill_best', 'drift_ratio',
              'var_step1', 'var_stepH', 'var_growth', 'win_snr_p10', 'win_snr_p50', 'win_snr_p90']
 TEACH_COLS = ['dataset', 'seq_len', 'H', 'teacher', 'coverage', 'mse_scaled', 'mse_vs_naive',
@@ -88,7 +93,8 @@ def data_metrics(Xc, Yc, period):
     n, L, C = Xc.shape
     H = Yc.shape[1]
     mu = Xc.mean(1, keepdims=True)
-    sd = Xc.std(1, keepdims=True) + EPS
+    sd_raw = Xc.std(1, keepdims=True)
+    sd = np.maximum(sd_raw, SD_FLOOR)
     Xz, Yz = (Xc - mu) / sd, (Yc - mu) / sd
 
     S_w = Yz.var(1)                                              # [n, C]
@@ -106,6 +112,7 @@ def data_metrics(Xc, Yc, period):
     var_h = Yz.var(0).mean(-1)                                    # [H]
     win_snr = 10 * np.log10((S_w.mean(1) + EPS) / (e_best.mean(1) + EPS))   # per window
     out = {
+        'flat_frac': float((sd_raw < SD_FLOOR).mean()),
         'S': S,
         'snr_persist_db': db(S, e_pers.mean()),
         'snr_seas_db': db(S, e_seas.mean()) if e_seas is not None else float('nan'),
