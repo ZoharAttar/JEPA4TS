@@ -169,6 +169,8 @@ def main():
     )
 
     tag = f"VisionTSpp_baseline_{args.dataset}_{args.mode}_{args.seq_len}_{args.pred_len}"
+    if periodicity != cfg['periodicity']:        # non-default period -> in the tag (default tags unchanged)
+        tag += f"_P{periodicity}"
     if args.test_noise is not None:
         tag += f"_noise{args.test_noise:g}"
     print(f"{'='*60}\n{tag}\n{'='*60}")
