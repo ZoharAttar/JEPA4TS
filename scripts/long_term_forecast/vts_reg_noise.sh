@@ -5,6 +5,7 @@
 # Three variants, same datasets/horizons/noise levels:
 #   patchtst_base    plain PatchTST                              (lambda = 0)
 #   patchtst_vtsreg  PatchTST + VisionTS++ MV prediction reg     (lambda = REG_LAMBDA)
+#   patchtst_vtsreglong  same, long-look-back VisionTS++ teacher (opt-in via VARIANTS)
 #   visionts         VisionTS++ alone, zero-shot MV forecaster   (no training)
 #
 # Additive Gaussian noise is injected into the TEST input window (x_enc) only:
@@ -58,9 +59,11 @@ VTS_RESULTS="${VTS_RESULTS:-result_visionts_noise.txt}"
 mkdir -p "$NOISE_LOG_DIR"
 
 # Datasets the standalone VisionTS++ evaluator supports (utils/eval_visionts_baseline.py).
-VTS_EVAL_DATASETS="ETTh1 ETTh2 exchange_rate"
+VTS_EVAL_DATASETS="ETTh1 ETTh2 exchange_rate electricity traffic"
 
-variant_lambda() { case "$1" in patchtst_base) echo 0 ;; patchtst_vtsreg) echo "$REG_LAMBDA" ;; esac; }
+variant_lambda() { case "$1" in patchtst_base) echo 0 ;; patchtst_vtsreg|patchtst_vtsreglong) echo "$REG_LAMBDA" ;; esac; }
+# reg source used to TRAIN a variant (patchtst_vtsreglong = long-look-back VisionTS++ teacher)
+variant_source() { case "$1" in patchtst_vtsreglong) echo visionts_long ;; *) echo visionts ;; esac; }
 
 # model_id used at TRAIN time (matches run_one in vts_pred_reg_multi.sh).
 train_model_id() {
@@ -68,6 +71,7 @@ train_model_id() {
   case "$v" in
     patchtst_base)   echo "${ds}_PatchTST_base_${seq}_${pred}" ;;
     patchtst_vtsreg) echo "${ds}_PatchTST_vtsreg${REG_LAMBDA}_${seq}_${pred}" ;;
+    patchtst_vtsreglong) echo "${ds}_PatchTST_vtsreglong${REG_LAMBDA}_${seq}_${pred}" ;;
   esac
 }
 
@@ -109,7 +113,7 @@ train_job() {  # ds p variant gpu
     echo "  [gpu $gpu][train] SKIP (ckpt exists): $mid"
   else
     echo "  [gpu $gpu][train] $mid (clean)"
-    run_one PatchTST "$ds" "$p" "$(variant_lambda "$v")" "$gpu"
+    SOURCE="$(variant_source "$v")" run_one PatchTST "$ds" "$p" "$(variant_lambda "$v")" "$gpu"
   fi
 }
 
